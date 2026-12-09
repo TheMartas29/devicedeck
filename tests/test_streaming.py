@@ -110,6 +110,7 @@ class FoldableBezelTest(unittest.TestCase):
             ox, oy = info["offset"]
             self.assertEqual(f"{sw}x{sh}", variant)
             self.assertTrue(ox + sw < fw and oy + sh < fh)
+            self.assertRegex(info["rev"], r"^[0-9a-f]{10}$")  # cache-busting URL suffix
         # Xcode's placeholder chrome is never drawn for it.
         self.assertIsNone(device_frame.frame_files("iPhone19,4"))
 

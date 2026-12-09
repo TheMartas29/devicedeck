@@ -190,12 +190,13 @@
     chrome.className = 'chrome';
     chrome.alt = '';
     chrome.draggable = false;
-    chrome.src = base + '.png';
+    const rev = frame.rev ? '?v=' + encodeURIComponent(frame.rev) : '';  // a redrawn bezel gets a new URL
+    chrome.src = base + '.png' + rev;
     Object.assign(chrome.style, {left: (-ox / sw * 100) + '%', top: (-oy / sh * 100) + '%',
                                  width: (fw / sw * 100) + '%', height: (fh / sh * 100) + '%'});
     // Clip the screen to the display's own shape, so square screenshot corners stay inside the bezel.
     if (frame.mask) {
-      const url = 'url("' + base + '.mask.png")';
+      const url = 'url("' + base + '.mask.png' + rev + '")';
       for (const el of [tile.video, tile.off]) {
         for (const prop of ['maskImage', 'webkitMaskImage']) el.style[prop] = url;
         for (const prop of ['maskSize', 'webkitMaskSize']) el.style[prop] = '100% 100%';

@@ -8,6 +8,7 @@ The result is a PNG with a transparent screen; the notch or island is its opaque
 over the screen image. Models with a Home button have no mask and give None.
 """
 import functools
+import hashlib
 import json
 import os
 import plistlib
@@ -361,6 +362,15 @@ def bezel_variant_files(product_type, variant):
     return png, mask, json.loads(info.read_text())
 
 
+def _rev(*paths):
+    """Short hash of the bezel files: the page adds it to their URLs (served with a long cache
+    lifetime), so a redrawn bezel is fetched again instead of an old one from the browser cache."""
+    digest = hashlib.sha1()
+    for path in paths:
+        digest.update(path.read_bytes())
+    return digest.hexdigest()[:10]
+
+
 def _variants_meta(product_type):
     variants = {}
     for variant in FOLDABLES[product_type]:
@@ -369,7 +379,7 @@ def _variants_meta(product_type):
             continue
         meta = found[2]
         variants[variant] = {**meta, "product": product_type, "mask": True, "content": meta["screen"],
-                             "variant": variant}
+                             "variant": variant, "rev": _rev(found[0], found[1])}
     if not variants:
         return None
     first = next(iter(variants.values()))
@@ -405,5 +415,7 @@ def frame_meta(product_type):
     meta = found[1]
     out = {k: meta[k] for k in ("product", "name", "screen", "frame", "offset", "island", "notch")}
     out["mask"] = bool(meta.get("mask"))
+    png = found[0]
+    out["rev"] = _rev(*[p for p in (png, png.with_name(f"{product_type}.mask.png")) if p.exists()])
     out["content"] = RENDER_SIZE.get(product_type, out["screen"])
     return out
