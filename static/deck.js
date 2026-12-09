@@ -25,6 +25,9 @@
   const keyOf = (d) => d.kind + ':' + d.id;
   const shown = () => devices.filter((d) => d.connected && !d.hidden);
   const isImage = (d) => d.kind !== 'ios' || /\.mjpg$/.test(d.stream || '');
+  // Simulators and Android come from side_panels.py as a WebSocket of JPEG messages: no browser
+  // limit of 6 streams per host, and frames the page has no time to show are skipped.
+  const isSocket = (d) => d.kind !== 'ios';
 
   // ----- tiles
 
@@ -60,8 +63,9 @@
     screen.append(video, off);
     el.append(label, screen);
     const tile = {key: keyOf(d), kind: d.kind, el, label, name, meta, screen, video, off,
-                  frame: null, ratio: null, src: null, image: isImage(d)};
-    if (tile.image) {
+                  frame: null, ratio: null, src: null, image: isImage(d), socket: isSocket(d),
+                  ws: null, pending: null, loading: false, url: null};
+    if (tile.image && !tile.socket) {
       const retry = () => {
         tile.off.hidden = false;
         setTimeout(() => reconnect(tile), 3000);
@@ -77,13 +81,70 @@
   function reconnect(tile) {
     if (tiles.get(tile.key) !== tile || !tile.src) return;
     tile.kicked = Date.now();
-    tile.video.src = tile.src + '?t=' + Date.now();
+    if (tile.socket) openSocket(tile);
+    else tile.video.src = tile.src + '?t=' + Date.now();
   }
+
+  function closeSocket(tile) {
+    if (!tile.ws) return;
+    tile.ws.onclose = tile.ws.onmessage = null;
+    tile.ws.close();
+    tile.ws = null;
+  }
+
+  // Watching costs the Mac capture and encoding, so a hidden page holds no sockets.
+  function openSocket(tile) {
+    closeSocket(tile);
+    if (!tile.src || document.hidden) return;
+    const ws = new WebSocket(tile.src);
+    ws.binaryType = 'blob';
+    ws.onmessage = (e) => { tile.pending = e.data; if (!tile.loading) showNext(tile); };
+    ws.onclose = () => {
+      if (tile.ws !== ws) return;
+      tile.ws = null;
+      tile.off.hidden = false;
+      setTimeout(() => { if (tiles.get(tile.key) === tile && !tile.ws) openSocket(tile); }, 3000);
+    };
+    tile.ws = ws;
+  }
+
+  // One image decodes at a time; a frame that arrives meanwhile replaces the waiting one.
+  function showNext(tile) {
+    const blob = tile.pending;
+    tile.pending = null;
+    if (!blob || tiles.get(tile.key) !== tile) { tile.loading = false; return; }
+    tile.loading = true;
+    const url = URL.createObjectURL(blob);
+    const done = () => {
+      if (tile.url) URL.revokeObjectURL(tile.url);
+      tile.url = url;
+      showNext(tile);
+    };
+    tile.video.onload = done;
+    tile.video.onerror = done;
+    tile.video.src = url;
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    for (const tile of tiles.values()) {
+      if (!tile.socket) continue;
+      if (document.hidden) closeSocket(tile);
+      else if (!tile.ws) openSocket(tile);
+    }
+  });
 
   function streamUrl(d) {
     if (!d.stream) return null;
-    if (d.kind === 'ios') return d.stream;
+    if (d.kind === 'ios') {
+      // The iPhone viewer crops its video's padding to the size the phone draws (viewer_patch.py).
+      const content = d.frame && (d.frame.content || d.frame.screen);
+      return content && !/\.mjpg$/.test(d.stream) ? d.stream + '#content=' + content.join('x') : d.stream;
+    }
     if (!panelsPort) return null;
+    if (isSocket(d)) {
+      const ws = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      return ws + '//' + location.hostname + ':' + panelsPort + d.stream.replace(/stream\.mjpg$/, 'frames.ws');
+    }
     return location.protocol + '//' + location.hostname + ':' + panelsPort + d.stream;
   }
 
@@ -96,7 +157,7 @@
     const src = streamUrl(d);
     if (src !== tile.src) {
       tile.src = src;
-      if (!src) tile.video.removeAttribute('src');
+      if (!src) { closeSocket(tile); tile.video.removeAttribute('src'); }
       else if (!tile.image) tile.video.src = src;
       else reconnect(tile);
     } else if (src && tile.image && !d.live && Date.now() - (tile.kicked || 0) > STALL_MS) {
@@ -134,6 +195,8 @@
   }
 
   function removeTile(tile) {
+    closeSocket(tile);
+    if (tile.url) URL.revokeObjectURL(tile.url);
     tile.video.removeAttribute('src');
     tile.el.remove();
     tiles.delete(tile.key);
@@ -152,24 +215,44 @@
     layout();
   }
 
-  // ----- sizes: every device as tall as fits, all of them across the window
+  // ----- sizes: every device as large as fits. Tries every number of columns and keeps the one
+  // with the most screen area, so a portrait window stacks devices in rows (the third one starts
+  // the second row on the left) and a wide window keeps them side by side.
 
-  function layout() {
-    const order = shown().map((d) => tiles.get(keyOf(d))).filter(Boolean);
-    if (!order.length) return;
-    const vw = document.documentElement.clientWidth, vh = document.documentElement.clientHeight;
-    const availH = vh - 2 * EDGE - LABEL_H, availW = vw - 2 * EDGE - GAP * (order.length - 1);
+  function sizes(order, cols, vw, vh) {
+    const rows = Math.ceil(order.length / cols);
+    const availH = (vh - 2 * EDGE - GAP * (rows - 1)) / rows - LABEL_H;
     const parts = order.map((t) => {
       const r = t.ratio || DEFAULT_RATIO[t.kind] || 0.46;
       const g = t.frame ? [t.frame.frame[0] / t.frame.screen[0], t.frame.frame[1] / t.frame.screen[1]] : null;
       const h = Math.max(40, g ? availH / g[1] : availH - 2 * BEZEL);
       return {t, r, g, w: h * r, fixed: g ? 0 : 2 * BEZEL, grow: g ? g[0] : 1};
     });
-    const flexible = parts.reduce((s, p) => s + p.w * p.grow, 0);
-    const fixed = parts.reduce((s, p) => s + p.fixed, 0);
-    const scale = flexible + fixed > availW ? Math.max(0.05, (availW - fixed) / flexible) : 1;
-    for (const p of parts) {
-      const w = Math.max(30, p.w * scale), h = w / p.r;
+    // One scale for all rows, so every device keeps the same size; the widest row decides.
+    let scale = 1;
+    for (let i = 0; i < parts.length; i += cols) {
+      const row = parts.slice(i, i + cols);
+      const availW = vw - 2 * EDGE - GAP * (row.length - 1);
+      const flexible = row.reduce((s, p) => s + p.w * p.grow, 0);
+      const fixed = row.reduce((s, p) => s + p.fixed, 0);
+      if (flexible + fixed > availW) scale = Math.min(scale, Math.max(0.05, (availW - fixed) / flexible));
+    }
+    const area = parts.reduce((s, p) => s + (p.w * scale) * (p.w * scale / p.r), 0);
+    return {parts, scale, area};
+  }
+
+  function layout() {
+    const order = shown().map((d) => tiles.get(keyOf(d))).filter(Boolean);
+    if (!order.length) return;
+    const vw = document.documentElement.clientWidth, vh = document.documentElement.clientHeight;
+    let best = null, bestCols = 1;
+    for (let cols = 1; cols <= order.length; cols++) {
+      const fit = sizes(order, cols, vw, vh);
+      if (!best || fit.area > best.area * 1.01) { best = fit; bestCols = cols; }
+    }
+    deck.style.gridTemplateColumns = 'repeat(' + bestCols + ', auto)';
+    for (const p of best.parts) {
+      const w = Math.max(30, p.w * best.scale), h = w / p.r;
       p.t.screen.style.width = w + 'px';
       p.t.screen.style.height = h + 'px';
       p.t.screen.style.margin = p.g ? ((p.g[1] - 1) * h / 2) + 'px ' + ((p.g[0] - 1) * w / 2) + 'px' : '';
@@ -211,13 +294,25 @@
     mark.hidden = true;
   }
 
-  // Where the dragged device would land: before the first shown device whose middle is right
-  // of the pointer (null = at the end).
-  function dropTarget(x) {
+  // Where the dragged device would land: in the row under the pointer, before the first device
+  // whose middle is right of the pointer (null = at the end).
+  function dropTarget(x, y) {
     const others = shown().map(keyOf).filter((k) => k !== dragKey).map((k) => tiles.get(k)).filter(Boolean);
-    for (const t of others) {
-      const r = t.el.getBoundingClientRect();
-      if (x < r.left + r.width / 2) return {before: t.key, tile: t, side: 'left'};
+    const rects = others.map((t) => t.el.getBoundingClientRect());
+    // The row: the one whose vertical span holds the pointer, else the nearest.
+    let rowTop = null, dist = Infinity;
+    for (const r of rects) {
+      const d = y < r.top ? r.top - y : y > r.bottom ? y - r.bottom : 0;
+      if (d < dist) { dist = d; rowTop = r.top; }
+    }
+    let last = -1;
+    for (let i = 0; i < others.length; i++) {
+      if (Math.abs(rects[i].top - rowTop) > 1) continue;
+      if (x < rects[i].left + rects[i].width / 2) return {before: others[i].key, tile: others[i], side: 'left'};
+      last = i;
+    }
+    if (last >= 0 && last + 1 < others.length) {
+      return {before: others[last + 1].key, tile: others[last], side: 'right'};
     }
     return {before: null, tile: others[others.length - 1] || null, side: 'right'};
   }
@@ -239,12 +334,13 @@
     if (!dragKey) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'move';
-    const target = dropTarget(e.clientX);
+    const target = dropTarget(e.clientX, e.clientY);
     dropBefore = target.before;
     const unchanged = newOrder(target.before).join('\n') === devices.map(keyOf).join('\n');
     if (!target.tile || unchanged) { mark.hidden = true; return; }
     const r = target.tile.el.getBoundingClientRect();
-    const rects = [...tiles.values()].map((t) => t.el.getBoundingClientRect());
+    const rects = [...tiles.values()].map((t) => t.el.getBoundingClientRect())
+      .filter((q) => Math.abs(q.top - r.top) <= 1);  // the target's row
     const top = Math.min(...rects.map((q) => q.top)), bottom = Math.max(...rects.map((q) => q.bottom));
     mark.style.left = (target.side === 'left' ? r.left - GAP / 2 : r.right + GAP / 2) + 'px';
     mark.style.top = top + 'px';
@@ -255,7 +351,7 @@
   document.addEventListener('drop', (e) => {
     if (!dragKey) return;
     e.preventDefault();
-    const before = dropBefore === undefined ? dropTarget(e.clientX).before : dropBefore;
+    const before = dropBefore === undefined ? dropTarget(e.clientX, e.clientY).before : dropBefore;
     const keys = newOrder(before);
     endDrag();
     reorder(keys);

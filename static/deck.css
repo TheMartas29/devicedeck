@@ -22,10 +22,11 @@ body {
 #deck {
   position: fixed;
   inset: 0;
-  display: flex;
-  flex-direction: row;
-  flex-wrap: nowrap;
+  display: grid;
+  grid-template-columns: repeat(1, auto);  /* deck.js sets the number of columns */
   align-items: center;
+  justify-items: center;
+  align-content: center;
   justify-content: center;
   gap: 16px;
   padding: 8px;

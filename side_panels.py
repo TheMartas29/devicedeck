@@ -8,8 +8,17 @@ Nothing here sends input to any device.
   decoded by ffmpeg into JPEG frames, sent as MJPEG. adb is found like the deck CLI finds it:
   env ADB, then PATH, then $ANDROID_HOME (or $ANDROID_SDK_ROOT, default ~/Library/Android/sdk)
   /platform-tools/adb. ffmpeg must be on PATH.
-- Simulators: `simctl io <udid> screenshot` polled (~2 fps), sent as MJPEG.
+- Simulators: simcap.swift, built on first use, reads the simulator's framebuffer and sends a
+  JPEG whenever the screen changes (up to DEVICEDECK_SIM_FPS, default 30). When it cannot be
+  built or run (private API changed with a new Xcode), `simctl io <udid> screenshot` is polled
+  instead (~2 fps). DEVICEDECK_SIM_CAPTURE=screenshot forces the fallback.
+
+Each stream is served as MJPEG (stream.mjpg) and as a WebSocket of JPEG messages (frames.ws). The
+page uses the WebSocket: a browser opens at most 6 HTTP/1.1 connections per host, so a 7th MJPEG
+stream would hang, and a WebSocket lets the page drop frames it has no time to show.
 """
+import base64
+import hashlib
 import asyncio
 import contextlib
 import io
@@ -35,6 +44,11 @@ IDLE_STOP_SECS = 5.0
 RETRY_SECS = 5.0
 KEEPALIVE_SECS = 5.0
 SIM_INTERVAL = 0.4  # shortest time between two simulator screenshots (one takes ~0.5 s)
+SIM_FPS = config.env("DEVICEDECK_SIM_FPS", default="30")
+SIM_LONGEST = config.env("DEVICEDECK_SIM_MAX_SIZE", default="1400")  # px, longest side of a frame
+SIM_QUALITY = "0.7"
+SIMCAP_SRC = Path(__file__).resolve().parent / "simcap.swift"
+WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 SIM_LIST_TTL = 5.0
 ADB_LIST_TTL = 5.0
 SERIAL_RE = re.compile(r"^[A-Za-z0-9._:\-]+$")
@@ -132,27 +146,40 @@ class Frames:
         if self.closed:
             return
         writer.write(head + b"\r\n--" + BOUNDARY + b"\r\n")
+
+        async def send(frame: bytes) -> None:
+            # The closing boundary goes out right after the frame: Chrome shows a part only
+            # once the next boundary arrives, and a still screen sends no next frame.
+            writer.write(b"Content-Type: image/jpeg\r\nContent-Length: " + str(len(frame)).encode() +
+                         b"\r\n\r\n" + frame + b"\r\n--" + BOUNDARY + b"\r\n")
+            await writer.drain()
+
+        await self.serve(send)
+
+    async def serve(self, send: Callable[[bytes], Awaitable[None]],
+                    gone: Optional[asyncio.Event] = None) -> None:
+        """Hand the newest frame to `send` whenever there is a new one, until `gone` is set or
+        close() is called. A slow viewer skips frames instead of falling behind."""
+        if self.closed:
+            return
         self.viewers += 1
         self._ensure_capture()
         sent = -1
         try:
-            while True:
+            while gone is None or not gone.is_set():
                 async with self.new_frame:
                     with contextlib.suppress(asyncio.TimeoutError):
                         await asyncio.wait_for(
-                            self.new_frame.wait_for(lambda: self.frame_no != sent or self.closed),
+                            self.new_frame.wait_for(lambda: self.frame_no != sent or self.closed or
+                                                    (gone is not None and gone.is_set())),
                             KEEPALIVE_SECS)
                     frame, sent = self.frame, self.frame_no
-                if self.closed:
+                if self.closed or (gone is not None and gone.is_set()):
                     return
                 self._ensure_capture()  # in case it was just stopping when this viewer came
                 if frame is None:
-                    continue
-                # The closing boundary goes out right after the frame: Chrome shows a part only
-                # once the next boundary arrives, and a still screen sends no next frame.
-                writer.write(b"Content-Type: image/jpeg\r\nContent-Length: " + str(len(frame)).encode() +
-                             b"\r\n\r\n" + frame + b"\r\n--" + BOUNDARY + b"\r\n")
-                await writer.drain()
+                    continue  # a still screen repeats its frame every KEEPALIVE_SECS
+                await send(frame)
         finally:
             self.viewers -= 1
 
@@ -334,10 +361,18 @@ class Androids:
         return [d.info() for d in self.devices.values()]
 
 
+class LiveCaptureError(RuntimeError):
+    """simcap failed: the private framebuffer API is not usable with this Xcode or simulator."""
+
+
 class Simulators:
-    """Booted iOS simulators, each with its own screenshot loop."""
+    """Booted iOS simulators, each with its own capture (simcap, or a screenshot loop)."""
 
     def __init__(self) -> None:
+        self.simcap: Optional[str] = None  # path of the built helper
+        self.simcap_error: Optional[str] = None  # why it cannot be used; set once, for good
+        self._simcap_lock = asyncio.Lock()
+        self._developer_dir: Optional[str] = None
         self.devices: dict[str, dict[str, Any]] = {}
         self.frames: dict[str, Frames] = {}
         self._listed_at = 0.0
@@ -395,6 +430,77 @@ class Simulators:
             return None
 
     async def _capture(self, udid: str, frames: Frames) -> None:
+        if await self._ensure_simcap():
+            try:
+                return await self._capture_live(udid, frames)
+            except LiveCaptureError as e:
+                if not frames.frame_no:  # never worked for this simulator: use screenshots for good
+                    self.simcap_error = str(e)
+                    logger.warning("simcap: %s; simulators fall back to screenshots", e)
+                raise
+        await self._capture_shots(udid, frames)
+
+    async def _ensure_simcap(self) -> bool:
+        """Build simcap.swift once (into the runtime dir, keyed by its source and the Xcode)."""
+        if self.simcap or self.simcap_error:
+            return self.simcap is not None
+        async with self._simcap_lock:
+            if self.simcap or self.simcap_error:
+                return self.simcap is not None
+            if config.env("DEVICEDECK_SIM_CAPTURE") == "screenshot":
+                self.simcap_error = "DEVICEDECK_SIM_CAPTURE=screenshot"
+                return False
+            try:
+                self._developer_dir = (await run("xcode-select", "-p")).strip()
+                key = hashlib.sha256(SIMCAP_SRC.read_bytes() + self._developer_dir.encode()).hexdigest()[:12]
+                binary = config.runtime_dir() / f"simcap-{key}"
+                if not binary.exists():
+                    tmp = binary.with_suffix(".tmp")
+                    logger.info("building simcap (once per Xcode)")
+                    await run("xcrun", "swiftc", "-O", "-o", str(tmp), str(SIMCAP_SRC), timeout=600.0)
+                    tmp.replace(binary)
+                self.simcap = str(binary)
+            except Exception as e:
+                self.simcap_error = first_line(e)
+                logger.warning("simcap unavailable, simulators use screenshots: %s", self.simcap_error)
+        return self.simcap is not None
+
+    async def _capture_live(self, udid: str, frames: Frames) -> None:
+        """Frames from simcap while someone watches. Raises LiveCaptureError when it fails."""
+        assert self.simcap and self._developer_dir
+        proc = await asyncio.create_subprocess_exec(
+            self.simcap, udid, self._developer_dir, SIM_FPS, SIM_LONGEST, SIM_QUALITY,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            limit=16 * 1024 * 1024)
+        assert proc.stdout is not None and proc.stderr is not None
+
+        async def read_frames() -> None:
+            assert proc.stdout is not None
+            while True:
+                length = int.from_bytes(await proc.stdout.readexactly(4), "big")
+                jpeg = await proc.stdout.readexactly(length)
+                frames.error = None
+                if udid in self.devices and not self.devices[udid].get("size"):
+                    self.devices[udid]["size"] = list(Image.open(io.BytesIO(jpeg)).size)
+                await frames.publish(jpeg)
+
+        reader = asyncio.create_task(read_frames())
+        ended = False  # simcap stopped by itself
+        try:
+            while not frames.idle() and not frames.closed and not reader.done():
+                await asyncio.wait({reader}, timeout=0.5)
+            ended = reader.done()
+        finally:
+            reader.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await reader
+            await stop_process(proc)
+        if not ended:
+            return
+        err = (await proc.stderr.read()).decode("utf-8", "replace").strip()
+        raise LiveCaptureError(err.splitlines()[-1] if err else f"simcap exited {proc.returncode}")
+
+    async def _capture_shots(self, udid: str, frames: Frames) -> None:
         path = self._shot_path(udid)
         try:
             while not frames.idle() and not frames.closed:
@@ -419,9 +525,69 @@ class Simulators:
         return out
 
 
+def ws_accept(key: str) -> str:
+    """Sec-WebSocket-Accept for a client's Sec-WebSocket-Key (RFC 6455 section 4.2.2)."""
+    return base64.b64encode(hashlib.sha1(key.encode() + WS_GUID).digest()).decode()
+
+
+def ws_frame(payload: bytes, opcode: int = 0x2) -> bytes:
+    """One unmasked, final server frame (binary by default)."""
+    n = len(payload)
+    if n < 126:
+        head = bytes([0x80 | opcode, n])
+    elif n < 1 << 16:
+        head = bytes([0x80 | opcode, 126]) + n.to_bytes(2, "big")
+    else:
+        head = bytes([0x80 | opcode, 127]) + n.to_bytes(8, "big")
+    return head + payload
+
+
+async def ws_wait_close(reader: asyncio.StreamReader) -> None:
+    """Read the client's frames until it closes or goes away. The page sends nothing else."""
+    while True:
+        head = await reader.readexactly(2)
+        n = head[1] & 0x7F
+        if n == 126:
+            n = int.from_bytes(await reader.readexactly(2), "big")
+        elif n == 127:
+            n = int.from_bytes(await reader.readexactly(8), "big")
+        await reader.readexactly(n + (4 if head[1] & 0x80 else 0))
+        if head[0] & 0x0F == 0x8:
+            return
+
+
+async def serve_websocket(frames: Frames, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+                          key: str) -> None:
+    """Each frame as one binary message, newest first, until the page closes the socket."""
+    writer.write(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                 b"Sec-WebSocket-Accept: " + ws_accept(key).encode() + b"\r\n\r\n")
+    gone = asyncio.Event()
+
+    async def watch() -> None:
+        with contextlib.suppress(Exception):
+            await ws_wait_close(reader)
+        gone.set()
+        async with frames.new_frame:  # wake serve() now rather than at its next keepalive
+            frames.new_frame.notify_all()
+
+    async def send(frame: bytes) -> None:
+        writer.write(ws_frame(frame))
+        await writer.drain()
+
+    watcher = asyncio.create_task(watch())
+    try:
+        await frames.serve(send, gone)
+        with contextlib.suppress(Exception):
+            writer.write(ws_frame(b"", 0x8))
+            await writer.drain()
+    finally:
+        watcher.cancel()
+
+
 class SidePanels:
     """The stream server. GET only: /android/<serial>/ and /sim/<udid>/ followed by stream.mjpg
-    (MJPEG while the client stays) or frame.jpg (the latest frame, 404 before the first one)."""
+    (MJPEG while the client stays), frames.ws (the same frames as WebSocket messages) or
+    frame.jpg (the latest frame, 404 before the first one)."""
 
     def __init__(self, bind: str, port: int, page_port: int) -> None:
         self.bind, self.port = bind, port
@@ -513,6 +679,11 @@ class SidePanels:
             return self._reply(writer, 404, b"not found", cors=cors)
         if leaf == "stream.mjpg":
             return await frames.stream(writer, self._stream_head(cors))
+        if leaf == "frames.ws":
+            key = headers.get("sec-websocket-key", "")
+            if "websocket" not in headers.get("upgrade", "").lower() or not key:
+                return self._reply(writer, 400, b"websocket only", cors=cors)
+            return await serve_websocket(frames, reader, writer, key)
         if leaf == "frame.jpg" and frames.frame is not None:
             return self._reply(writer, 200, frames.frame, b"image/jpeg", cors)
         return self._reply(writer, 404, b"not found", cors=cors)

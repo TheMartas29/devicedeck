@@ -79,7 +79,32 @@ def html() -> bytes:
 def js() -> bytes:
     body = (_DIR / "viewer.js").read_bytes()
     body = body.replace(b"__AUDIO_DEFAULT_ON__", b"false").replace(b"__COMPENSATE_DEFAULT__", b"true")
-    return _relative(body)
+    return _relative(_crop_padding(body))
+
+
+# The phone pads its video to the encoder's block size on the right and bottom (an iPhone 12 mini
+# sends 1136x2464 for its 1125x2436 image), and viewer.js draws the padding as a black band
+# inside the bezel. The page passes the drawn size as #content=WxH; drawFrame then treats only
+# that top-left part as the frame. Padding up to 64 px only, so a downscaled stream is left alone.
+CONTENT_JS = rb"""
+function deckContent(fw, fh) {
+    const m = /content=(\d+)x(\d+)/.exec(location.hash);
+    if (!m) return [fw, fh];
+    let ew = +m[1], eh = +m[2];
+    if (fw > fh) [ew, eh] = [eh, ew];
+    return fw >= ew && fh >= eh && fw - ew <= 64 && fh - eh <= 64 ? [ew, eh] : [fw, fh];
+}
+function drawFrame(f) {
+    const sideways = Math.abs(visualRotation % 180) === 90;
+    const [fw, fh] = deckContent(f.displayWidth, f.displayHeight);"""
+DRAW_FRAME_HEAD = (b"function drawFrame(f) {\n    const sideways = Math.abs(visualRotation % 180) === 90;\n"
+                   b"    const fw = f.displayWidth, fh = f.displayHeight;")
+
+
+def _crop_padding(body: bytes) -> bytes:
+    if DRAW_FRAME_HEAD not in body:
+        return body  # another pymobiledevice3 version: show the padding rather than break the viewer
+    return body.replace(DRAW_FRAME_HEAD, CONTENT_JS.strip(), 1)
 
 
 def css() -> bytes:

@@ -115,7 +115,7 @@ class SimulatorTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(30)
 
             sims = side_panels.Simulators()
-            frames = side_panels.Frames(lambda f: sims._capture("UDID", f))
+            frames = side_panels.Frames(lambda f: sims._capture_shots("UDID", f))
             frames.viewers = 1
             with mock.patch.object(side_panels, "run", fake_run):
                 frames._ensure_capture()

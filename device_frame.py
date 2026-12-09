@@ -232,12 +232,19 @@ def mask_file(product_type):
     return mask if mask.exists() else None
 
 
+# Models that draw a larger image than their panel and scale it down (iPhone 12 mini and 13 mini
+# render 1125x2436 for a 1080x2340 panel). Their iOS 27 video carries that drawn size.
+RENDER_SIZE = {"iPhone13,1": [1125, 2436], "iPhone14,4": [1125, 2436]}
+
+
 def frame_meta(product_type):
-    """Bezel geometry for the page (no image), or None."""
+    """Bezel geometry for the page (no image), or None. "content" is the size of the image the
+    phone draws, which its video stream carries (padded on the right and bottom)."""
     found = frame_files(product_type)
     if found is None:
         return None
     meta = found[1]
     out = {k: meta[k] for k in ("product", "name", "screen", "frame", "offset", "island", "notch")}
     out["mask"] = bool(meta.get("mask"))
+    out["content"] = RENDER_SIZE.get(product_type, out["screen"])
     return out

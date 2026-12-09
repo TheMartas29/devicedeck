@@ -51,7 +51,7 @@ Then pair each device as described in [Device types](#device-types). A device sh
    ▼
  phoned.py  (the hub; `phone start` runs it)
    ├─ preview.py       the page server, port 7317 (DEVICEDECK_PORT)
-   ├─ side_panels.py   simulator stills (simctl) and Android video (adb screenrecord → ffmpeg), port 7318
+   ├─ side_panels.py   simulator video (simcap.swift) and Android video (adb screenrecord → ffmpeg), port 7318
    ├─ Unix socket      ~/Library/Caches/devicedeck/phoned.sock  ◄── deck, phone, phonec
    └─ ios_worker.py    one process per connected iPhone: CoreDevice tunnel, screen stream or
                        screenshot polling, keep-awake, input and accessibility
@@ -184,7 +184,13 @@ The page label then says Wi-Fi. Wi-Fi control has not been tested as thoroughly 
 
 ### iOS simulator
 
-**What you see.** The page's video server takes `xcrun simctl io <udid> screenshot` about twice a second while the page is open, and sends a picture when the screen changed. The frame is drawn from Xcode's data for the simulated model.
+**What you see.** Live video, up to 30 frames a second, only while the page is open. The video server builds `simcap.swift` on first use (`xcrun swiftc`, once per Xcode, into the runtime directory) and runs one per simulator. It reads the simulator's screen buffer through Apple's private CoreSimulator and SimulatorKit frameworks, the way [idb](https://github.com/facebook/idb) and [serve-sim](https://github.com/EvanBacon/serve-sim) do, and sends a JPEG only when the screen changed. If a new Xcode breaks that private API, the server falls back to `xcrun simctl io <udid> screenshot` (about 2 frames a second) by itself. The page receives frames over a WebSocket, so any number of simulators can stream at once (a browser opens at most 6 HTTP connections per host). The frame is drawn from Xcode's data for the simulated model.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DEVICEDECK_SIM_FPS` | `30` | Frames per second at most, per simulator. |
+| `DEVICEDECK_SIM_MAX_SIZE` | `1400` | Longest side of a frame in pixels. Smaller is lighter for the Mac. |
+| `DEVICEDECK_SIM_CAPTURE` | | `screenshot` turns simcap off and uses `simctl io screenshot`. |
 
 **How control works.** `shot`, `launch` and `apps` use `xcrun simctl`. Input (`tap`, `swipe`, `type`, `key`) and `elements` use the RocketSim CLI.
 
