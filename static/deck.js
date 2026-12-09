@@ -1,6 +1,7 @@
 // devicedeck preview page: every shown device side by side, view only.
-// The only controls: the gear (device list: show/hide, rename, move up/down) and dragging a
-// device by its label to reorder. Both save through POST /api/config. Nothing here sends input
+// The only controls: the theme button (kept in this browser), the gear (device list: show/hide,
+// rename, move up/down) and dragging a device by its label to reorder. The last two save through
+// POST /api/config. Nothing here sends input
 // to a device: iPhone frames ignore pointer events (CSS) and block every event inside
 // (viewer_patch.py), and the server passes only stream paths to the iPhones.
 (() => {
@@ -13,6 +14,25 @@
   const empty = document.getElementById('empty');
   const mark = document.getElementById('drop-mark');
   const gear = document.getElementById('gear');
+
+  // ----- theme: automatic (the system's light or dark), dark or light; kept in this browser.
+  const THEMES = ['auto', 'dark', 'light'];
+  const themeButton = document.getElementById('theme');
+  function applyTheme(theme) {
+    if (theme === 'auto') delete document.documentElement.dataset.theme;
+    else document.documentElement.dataset.theme = theme;
+    const label = 'Theme: ' + (theme === 'auto' ? 'automatic' : theme) + '. Click to change.';
+    themeButton.title = label;
+    themeButton.setAttribute('aria-label', label);
+  }
+  let theme = 'auto';
+  try { theme = THEMES.includes(localStorage.theme) ? localStorage.theme : 'auto'; } catch (e) { /* storage off */ }
+  applyTheme(theme);
+  themeButton.addEventListener('click', () => {
+    theme = THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length];
+    try { localStorage.theme = theme; } catch (e) { /* storage off */ }
+    applyTheme(theme);
+  });
   const panel = document.getElementById('panel');
   const list = document.getElementById('list');
   const status = document.getElementById('status');
