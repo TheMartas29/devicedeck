@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from PIL import Image, ImageChops, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 import config
 
@@ -48,6 +48,19 @@ CHROME_DIR = _first_dir(
     "DEVICEDECK_DEVICE_CHROME", "/Library/Developer/DeviceKit/Chrome",
     _XCODE and f"{_XCODE}/Platforms/iPhoneOS.platform/Library/Developer/DeviceKit/Chrome")
 SCALE = 3  # px per point, like Super Retina screens
+# The bezel's hole is this much smaller than the display shape that clips the screen. Where both
+# have soft (anti-aliased) edges on the same pixels, the page background shows through between
+# them as a light seam around a dark screen; the glass now overlaps the screen edge instead.
+HOLE_INSET = 2
+
+
+def _inset(alpha):
+    """`alpha` shrunk by HOLE_INSET px, also along the image border (padded with nothing)."""
+    pad = HOLE_INSET + 1
+    padded = Image.new("L", (alpha.width + 2 * pad, alpha.height + 2 * pad), 0)
+    padded.paste(alpha, (pad, pad))
+    shrunk = padded.filter(ImageFilter.MinFilter(2 * HOLE_INSET + 1))
+    return shrunk.crop((pad, pad, pad + alpha.width, pad + alpha.height))
 PRODUCT_RE = re.compile(r"^[A-Za-z]+[0-9]+,[0-9]+$")
 
 # Island width and height in points. Not in Xcode's data: known sizes, not measurements.
@@ -158,7 +171,7 @@ def render(product_type):
         hole = Image.new("L", (sw, sh), 255)
         if profile.get("framebufferMask"):
             mask = rasterize(resources / f"{profile['framebufferMask']}.pdf", sw, sh, tmp)
-            hole = mask.getchannel("A")
+            hole = _inset(mask.getchannel("A"))
         body.paste((0, 0, 0, 0), (b, b), hole)
 
     island = False
@@ -339,7 +352,7 @@ def draw_foldable(product_type, variant):
             draw.rectangle(((mid - 3) * k, y0 * k, (mid + 3) * k, y1 * k), fill=HINGE_COLOR)
     image = big.resize((fw, fh), Image.LANCZOS)
     # Cut the display out of the glass.
-    image.paste((0, 0, 0, 0), (ox, oy), shape)
+    image.paste((0, 0, 0, 0), (ox, oy), _inset(shape))
     mask = Image.new("RGBA", (sw, sh), (255, 255, 255, 0))
     mask.putalpha(shape)
     return image, mask, {"screen": [sw, sh], "frame": [fw, fh], "offset": [ox, oy]}

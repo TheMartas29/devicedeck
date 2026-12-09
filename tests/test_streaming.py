@@ -139,3 +139,25 @@ class FoldableBezelTest(unittest.TestCase):
         self.assertTrue(device_frame.VARIANT_RE.match("2853x2007"))
         for bad in ("../x", "2007x", "x2853", "2007x2853.png"):
             self.assertFalse(device_frame.VARIANT_RE.match(bad))
+
+
+class BezelSeamTest(unittest.TestCase):
+    """The glass overlaps the screen edge, so no page background shows between them."""
+
+    def test_hole_smaller_than_display_shape(self):
+        if device_frame.find_device_type("iPhone13,2") is None:
+            self.skipTest("no iPhone 12 device profile")
+        import tempfile
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as runtime, \
+                mock.patch.object(device_frame.config, "RUNTIME_DIR", Path(runtime)):
+            png, meta = device_frame.frame_files("iPhone13,2")
+            bezel = Image.open(png).getchannel("A")
+            shape = Image.open(device_frame.mask_file("iPhone13,2")).getchannel("A")
+            ox, oy = meta["offset"]
+            w, h = shape.size
+            # Wherever the screen is partly hidden by its shape, the bezel is fully opaque.
+            for y in range(0, h, 7):
+                for x in list(range(0, 40)) + list(range(w - 40, w)):
+                    if 0 < shape.getpixel((x, y)) < 255:
+                        self.assertEqual(bezel.getpixel((ox + x, oy + y)), 255, (x, y))
