@@ -468,8 +468,10 @@ class Simulators:
     async def _capture_live(self, udid: str, frames: Frames) -> None:
         """Frames from simcap while someone watches. Raises LiveCaptureError when it fails."""
         assert self.simcap and self._developer_dir
+        product = (self.devices.get(udid, {}).get("frame") or {}).get("product")
+        turns = await asyncio.to_thread(device_frame.display_rotations, product) if product else ""
         proc = await asyncio.create_subprocess_exec(
-            self.simcap, udid, self._developer_dir, SIM_FPS, SIM_LONGEST, SIM_QUALITY,
+            self.simcap, udid, self._developer_dir, SIM_FPS, SIM_LONGEST, SIM_QUALITY, *([turns] if turns else []),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             limit=16 * 1024 * 1024)
         assert proc.stdout is not None and proc.stderr is not None
@@ -477,11 +479,13 @@ class Simulators:
         async def read_frames() -> None:
             assert proc.stdout is not None
             while True:
-                length = int.from_bytes(await proc.stdout.readexactly(4), "big")
+                head = await proc.stdout.readexactly(8)
+                length = int.from_bytes(head[:4], "big")
+                size = [int.from_bytes(head[4:6], "big"), int.from_bytes(head[6:8], "big")]
                 jpeg = await proc.stdout.readexactly(length)
                 frames.error = None
-                if udid in self.devices and not self.devices[udid].get("size"):
-                    self.devices[udid]["size"] = list(Image.open(io.BytesIO(jpeg)).size)
+                if udid in self.devices:
+                    self.devices[udid]["size"] = size  # changes when a foldable folds or opens
                 await frames.publish(jpeg)
 
         reader = asyncio.create_task(read_frames())

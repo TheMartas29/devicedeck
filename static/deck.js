@@ -149,7 +149,7 @@
   }
 
   function updateTile(tile, d, index) {
-    tile.el.style.order = String(index);
+    tile.el.style.order = String(2 * index);  // odd orders are row breaks
     if (tile.name.textContent !== d.name) tile.name.textContent = d.name;
     if (!tile.image && tile.video.title !== d.name) tile.video.title = d.name;
     if (tile.meta.textContent !== (d.meta || '')) tile.meta.textContent = d.meta || '';
@@ -165,23 +165,37 @@
     }
     tile.off.hidden = !!d.live;
     tile.off.textContent = d.error || 'connecting…';
-    if (d.frame && !tile.frame) setFrame(tile, d.frame);
+    if (d.frame) {
+      const frame = pickFrame(d.frame, d.size);
+      const key = frame.product + '.' + (frame.variant || '');
+      if (key !== tile.frameKey) { tile.frameKey = key; setFrame(tile, frame); }
+    }
     if (!tile.frame && d.size && d.size[0] && d.size[1]) tile.ratio = d.size[0] / d.size[1];
+  }
+
+  // A foldable has a bezel per display ("variants", keyed "WxH"); the stream's size picks one.
+  function pickFrame(frame, size) {
+    if (!frame.variants) return frame;
+    const key = size && size[0] && size[1] ? size.join('x') : frame.variant;
+    const variant = frame.variants[key] || frame.variants[frame.variant];
+    return variant ? Object.assign({product: frame.product}, variant) : frame;
   }
 
   // Bezel from device_frame.py laid over the screen; the screen sits in its middle.
   function setFrame(tile, frame) {
     const [sw, sh] = frame.screen, [fw, fh] = frame.frame, [ox, oy] = frame.offset;
+    const base = '/frame/' + encodeURIComponent(frame.product) + (frame.variant ? '.' + frame.variant : '');
+    if (tile.chrome) tile.chrome.remove();
     const chrome = new Image();
     chrome.className = 'chrome';
     chrome.alt = '';
     chrome.draggable = false;
-    chrome.src = '/frame/' + encodeURIComponent(frame.product) + '.png';
+    chrome.src = base + '.png';
     Object.assign(chrome.style, {left: (-ox / sw * 100) + '%', top: (-oy / sh * 100) + '%',
                                  width: (fw / sw * 100) + '%', height: (fh / sh * 100) + '%'});
     // Clip the screen to the display's own shape, so square screenshot corners stay inside the bezel.
     if (frame.mask) {
-      const url = 'url("/frame/' + encodeURIComponent(frame.product) + '.mask.png")';
+      const url = 'url("' + base + '.mask.png")';
       for (const el of [tile.video, tile.off]) {
         for (const prop of ['maskImage', 'webkitMaskImage']) el.style[prop] = url;
         for (const prop of ['maskSize', 'webkitMaskSize']) el.style[prop] = '100% 100%';
@@ -190,6 +204,7 @@
     }
     tile.screen.classList.add('framed');
     tile.screen.append(chrome);
+    tile.chrome = chrome;
     tile.frame = frame;
     tile.ratio = sw / sh;
   }
@@ -250,7 +265,13 @@
       const fit = sizes(order, cols, vw, vh);
       if (!best || fit.area > best.area * 1.01) { best = fit; bestCols = cols; }
     }
-    deck.style.gridTemplateColumns = 'repeat(' + bestCols + ', auto)';
+    for (const el of deck.querySelectorAll('.row-break')) el.remove();
+    for (let i = bestCols; i < order.length; i += bestCols) {
+      const br = document.createElement('div');
+      br.className = 'row-break';
+      br.style.order = String(2 * i - 1);
+      deck.append(br);
+    }
     for (const p of best.parts) {
       const w = Math.max(30, p.w * best.scale), h = w / p.r;
       p.t.screen.style.width = w + 'px';
@@ -299,15 +320,17 @@
   function dropTarget(x, y) {
     const others = shown().map(keyOf).filter((k) => k !== dragKey).map((k) => tiles.get(k)).filter(Boolean);
     const rects = others.map((t) => t.el.getBoundingClientRect());
-    // The row: the one whose vertical span holds the pointer, else the nearest.
-    let rowTop = null, dist = Infinity;
+    // The row: the one whose vertical span holds the pointer, else the nearest. Devices of one
+    // row share its middle, not their top.
+    let row = null, dist = Infinity;
     for (const r of rects) {
       const d = y < r.top ? r.top - y : y > r.bottom ? y - r.bottom : 0;
-      if (d < dist) { dist = d; rowTop = r.top; }
+      if (d < dist) { dist = d; row = r; }
     }
     let last = -1;
     for (let i = 0; i < others.length; i++) {
-      if (Math.abs(rects[i].top - rowTop) > 1) continue;
+      const mid = (rects[i].top + rects[i].bottom) / 2;
+      if (!row || mid < row.top || mid > row.bottom) continue;
       if (x < rects[i].left + rects[i].width / 2) return {before: others[i].key, tile: others[i], side: 'left'};
       last = i;
     }

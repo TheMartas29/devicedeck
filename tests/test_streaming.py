@@ -84,3 +84,57 @@ class ViewerPatchTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FoldableBezelTest(unittest.TestCase):
+    """The bezel drawn for a foldable (iPhone Duo), one per display. Needs the iPhone Duo device
+    profile from Xcode for the display shapes."""
+
+    def setUp(self):
+        if device_frame.find_device_type("iPhone19,4") is None:
+            self.skipTest("no iPhone Duo device profile")
+        import tempfile
+        self.runtime = tempfile.TemporaryDirectory()
+        patcher = mock.patch.object(device_frame.config, "RUNTIME_DIR", Path(self.runtime.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.runtime.cleanup)
+
+    def test_a_bezel_per_display(self):
+        meta = device_frame.frame_meta("iPhone19,4")
+        self.assertEqual(sorted(meta["variants"]), ["1398x2034", "2853x2007"])  # inner one turned
+        self.assertEqual(meta["variant"], "1398x2034")
+        for variant, info in meta["variants"].items():
+            sw, sh = info["screen"]
+            fw, fh = info["frame"]
+            ox, oy = info["offset"]
+            self.assertEqual(f"{sw}x{sh}", variant)
+            self.assertTrue(ox + sw < fw and oy + sh < fh)
+        # Xcode's placeholder chrome is never drawn for it.
+        self.assertIsNone(device_frame.frame_files("iPhone19,4"))
+
+    def test_display_shape(self):
+        from PIL import Image
+        for variant, camera in (("1398x2034", (0.898, 0.070)), ("2853x2007", None)):
+            png, mask, meta = device_frame.bezel_variant_files("iPhone19,4", variant)
+            shape = Image.open(mask).getchannel("A")
+            w, h = shape.size
+            self.assertEqual(shape.getpixel((w // 2, h // 2)), 255)  # the screen shows
+            self.assertEqual(shape.getpixel((w - 2, 2)), 0)  # rounded corner
+            if camera:
+                self.assertEqual(shape.getpixel((int(camera[0] * w), int(camera[1] * h))), 0)  # camera
+            bezel = Image.open(png).getchannel("A")
+            ox, oy = meta["offset"]
+            self.assertEqual(bezel.getpixel((ox + w // 2, oy + h // 2)), 0)  # see-through screen
+            self.assertEqual(bezel.getpixel((ox - 20, oy + h // 2)), 255)  # opaque border
+
+    def test_unknown_display(self):
+        self.assertIsNone(device_frame.bezel_variant_files("iPhone19,4", "100x100"))
+
+    def test_display_rotations(self):
+        self.assertEqual(device_frame.display_rotations("iPhone19,4"), "2007x2853:90")
+
+    def test_variant_names(self):
+        self.assertTrue(device_frame.VARIANT_RE.match("2853x2007"))
+        for bad in ("../x", "2007x", "x2853", "2007x2853.png"):
+            self.assertFalse(device_frame.VARIANT_RE.match(bad))

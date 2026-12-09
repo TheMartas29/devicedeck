@@ -16,7 +16,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
 import config
 
@@ -203,7 +203,7 @@ def render_mask(product_type):
 def frame_files(product_type):
     """(PNG path, metadata) of the model's bezel, drawn on first use and then cached; None when
     the model has no bezel. The display mask is cached next to it as <model>.mask.png."""
-    if not product_type or not PRODUCT_RE.match(product_type):
+    if not product_type or not PRODUCT_RE.match(product_type) or product_type in FOLDABLES:
         return None
     cache = config.runtime_dir() / "frames"
     png, info = cache / f"{product_type}.png", cache / f"{product_type}.json"
@@ -237,9 +237,168 @@ def mask_file(product_type):
 RENDER_SIZE = {"iPhone13,1": [1125, 2436], "iPhone14,4": [1125, 2436]}
 
 
+# Foldables (iPhone Duo): Xcode has no bezel for them (its chrome is a placeholder), so the bezel
+# is drawn here, one per display: the cover display while folded, the inner one while open. The
+# display shape (corners) comes from each display's mask in the device profile; the body, hinge,
+# buttons and camera are drawn from the measurements below (fractions of the body, in pixels at
+# SCALE 3), not from any Apple artwork. Keyed by the display size as shown ("WxH", after the turn
+# in display_rotations); the page picks the bezel for the size the stream reports.
+FOLDABLES = {
+    "iPhone19,4": {
+        "1398x2034": {  # folded: cover display, hinge on the left
+            "border": 54, "hinge": "left", "camera": (0.898, 0.070),
+            "buttons": [("top", 0.45, 0.57), ("top", 0.61, 0.73), ("right", 0.29, 0.44)],
+        },
+        "2853x2007": {  # open: inner display, the fold runs top to bottom in the middle
+            "border": 66, "hinge": "middle", "camera": None,  # iOS draws under it: not cut out
+            "buttons": [("top", 0.525, 0.57), ("top", 0.585, 0.63), ("right", 0.22, 0.33)],
+        },
+    },
+}
+CAMERA = 108  # punch-hole diameter, px
+FRAME_EDGE = 10  # metal band around the black glass, px
+FRAME_COLOR = (58, 66, 84, 255)
+HINGE_COLOR = (44, 50, 64, 255)
+BUTTON_COLOR = (70, 80, 100, 255)
+VARIANT_RE = re.compile(r"^[0-9]{2,5}x[0-9]{2,5}$")
+
+
+def _displays(product_type):
+    """{"WxH" as shown: (display dict from the profile, clockwise turn)} for a foldable."""
+    found = find_device_type(product_type)
+    if found is None:
+        return {}
+    out = {}
+    for display in found[2].get("displays", []):
+        if display.get("displayType") != "integrated":
+            continue
+        turn = (360 - int(display.get("nativeRotation", 0))) % 360
+        w, h = display["width"], display["height"]
+        out[f"{h}x{w}" if turn in (90, 270) else f"{w}x{h}"] = (display, turn)
+    return out
+
+
+def draw_foldable(product_type, variant):
+    """(bezel PNG image, display shape image, metadata) for one display of a foldable."""
+    spec = FOLDABLES[product_type][variant]
+    display, turn = _displays(product_type)[variant]
+    resources = find_device_type(product_type)[0]
+    sw, sh = (int(v) for v in variant.split("x"))
+    with tempfile.TemporaryDirectory() as tmp:
+        shape = rasterize(resources / f"{display['framebufferMaskIdentifier']}.pdf",
+                          display["width"], display["height"], tmp).getchannel("A")
+    if turn:
+        shape = shape.rotate(-turn, expand=True)  # PIL turns counterclockwise
+    if spec["camera"]:  # iOS keeps clear of it (the status bar sits below)
+        cx, cy = spec["camera"][0] * sw, spec["camera"][1] * sh
+        ImageDraw.Draw(shape).ellipse((cx - CAMERA / 2, cy - CAMERA / 2, cx + CAMERA / 2, cy + CAMERA / 2), fill=0)
+
+    b = spec["border"]
+    slab = 34 if spec["hinge"] == "left" else 0  # the folded-away half, seen edge on
+    pad = 12  # room for the buttons
+    ox, oy = pad + slab + b, pad + b
+    fw, fh = ox + sw + b + pad, oy + sh + b + pad
+    # Corner radii of the body: the display's, plus the border. Drawn at 2x, then scaled down.
+    radii = {k: display.get(f"cornerRadius{k}", 55) * SCALE + b for k in ("UL", "UR", "LR", "LL")}
+    if turn == 90:  # the corners move with the turn
+        radii = {"UL": radii["LL"], "UR": radii["UL"], "LR": radii["UR"], "LL": radii["LR"]}
+    k = 2
+    big = Image.new("RGBA", (fw * k, fh * k), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(big)
+
+    def body(x0, y0, x1, y1, color, shrink=0):
+        """Rounded box with the four radii (less `shrink`), as the union of four rounded boxes."""
+        mask = Image.new("L", big.size, 0)
+        mdraw = ImageDraw.Draw(mask)
+        for corner, flags in (("UL", (True, False, False, False)), ("UR", (False, True, False, False)),
+                              ("LR", (False, False, True, False)), ("LL", (False, False, False, True))):
+            part = Image.new("L", big.size, 0)
+            ImageDraw.Draw(part).rounded_rectangle((x0 * k, y0 * k, x1 * k, y1 * k),
+                                                   radius=max(1, (radii[corner] - shrink) * k), fill=255,
+                                                   corners=flags)
+            mask = part if corner == "UL" else ImageChops.darker(mask, part)
+        big.paste(color, (0, 0), mask)
+
+    bx0, by0, bx1, by1 = ox - b, oy - b, ox + sw + b, oy + sh + b
+    for side, start, stop in spec["buttons"]:
+        if side == "top":
+            x0, x1 = bx0 + start * (bx1 - bx0), bx0 + stop * (bx1 - bx0)
+            draw.rounded_rectangle((x0 * k, (by0 - 9) * k, x1 * k, (by0 + 10) * k), radius=6 * k, fill=BUTTON_COLOR)
+        else:
+            y0, y1 = by0 + start * (by1 - by0), by0 + stop * (by1 - by0)
+            draw.rounded_rectangle(((bx1 - 10) * k, y0 * k, (bx1 + 9) * k, y1 * k), radius=6 * k, fill=BUTTON_COLOR)
+    if slab:
+        draw.rounded_rectangle(((bx0 - slab) * k, (by0 + 30) * k, (bx0 + 20) * k, (by1 - 30) * k),
+                               radius=16 * k, fill=HINGE_COLOR)
+    body(bx0, by0, bx1, by1, FRAME_COLOR)
+    body(bx0 + FRAME_EDGE, by0 + FRAME_EDGE, bx1 - FRAME_EDGE, by1 - FRAME_EDGE, (0, 0, 0, 255), FRAME_EDGE)
+    if spec["hinge"] == "middle":  # where the two halves meet, on the metal band
+        mid = (bx0 + bx1) / 2
+        for y0, y1 in ((by0, by0 + FRAME_EDGE + 2), (by1 - FRAME_EDGE - 2, by1)):
+            draw.rectangle(((mid - 3) * k, y0 * k, (mid + 3) * k, y1 * k), fill=HINGE_COLOR)
+    image = big.resize((fw, fh), Image.LANCZOS)
+    # Cut the display out of the glass.
+    image.paste((0, 0, 0, 0), (ox, oy), shape)
+    mask = Image.new("RGBA", (sw, sh), (255, 255, 255, 0))
+    mask.putalpha(shape)
+    return image, mask, {"screen": [sw, sh], "frame": [fw, fh], "offset": [ox, oy]}
+
+
+def bezel_variant_files(product_type, variant):
+    """(PNG path, mask path, metadata) of one display of a foldable, drawn on first use and cached
+    in the runtime dir; None for an unknown model or display."""
+    if variant not in FOLDABLES.get(product_type, {}) or variant not in _displays(product_type):
+        return None
+    cache = config.runtime_dir() / "frames"
+    base = f"{product_type}.{variant}"
+    png, mask, info = cache / f"{base}.png", cache / f"{base}.mask.png", cache / f"{base}.json"
+    if not (png.exists() and mask.exists() and info.exists()):
+        image, shape, meta = draw_foldable(product_type, variant)
+        cache.mkdir(parents=True, exist_ok=True)
+        image.save(png, optimize=True)
+        shape.save(mask, optimize=True)
+        info.write_text(json.dumps(meta))
+    return png, mask, json.loads(info.read_text())
+
+
+def _variants_meta(product_type):
+    variants = {}
+    for variant in FOLDABLES[product_type]:
+        found = bezel_variant_files(product_type, variant)
+        if found is None:
+            continue
+        meta = found[2]
+        variants[variant] = {**meta, "product": product_type, "mask": True, "content": meta["screen"],
+                             "variant": variant}
+    if not variants:
+        return None
+    first = next(iter(variants.values()))
+    found = find_device_type(product_type)
+    name = found[2]["ArtworkTraits"].get("ArtworkDeviceProductDescription") if found else None
+    return {**first, "product": product_type, "name": name or product_type, "island": False,
+            "notch": False, "variants": variants}
+
+
+def display_rotations(product_type):
+    """simcap's turn list ("WxH:deg,...") for displays mounted turned (nativeRotation in the
+    device profile), e.g. "2007x2853:90" for iPhone Duo's inner display; "" when none."""
+    found = find_device_type(product_type) if product_type else None
+    if found is None:
+        return ""
+    turns = []
+    for display in found[2].get("displays", []):
+        native = int(display.get("nativeRotation", 0)) % 360
+        if native and display.get("displayType") == "integrated":
+            turns.append(f"{display['width']}x{display['height']}:{(360 - native) % 360}")
+    return ",".join(turns)
+
+
 def frame_meta(product_type):
     """Bezel geometry for the page (no image), or None. "content" is the size of the image the
-    phone draws, which its video stream carries (padded on the right and bottom)."""
+    phone draws, which its video stream carries (padded on the right and bottom). A model in
+    FOLDABLES also has "variants": the same per display size ("WxH")."""
+    if product_type in FOLDABLES:
+        return _variants_meta(product_type)
     found = frame_files(product_type)
     if found is None:
         return None

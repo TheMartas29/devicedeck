@@ -7,7 +7,8 @@ Routes:
   GET  /api/config             the user's device list (config.CONFIG_PATH)
   POST /api/config             save it (application/json only); the gear panel and drag-and-drop use this.
                                409 while the current file does not load (it is never overwritten then)
-  GET  /frame/<model>.png      bezel image from device_frame.py (<model>.mask.png: display shape)
+  GET  /frame/<model>.png      bezel image from device_frame.py (<model>.mask.png: display shape;
+                               <model>.<WxH>.png: one display of a foldable)
   GET  /ios/<udid>/...         view-only viewer for one iPhone (viewer_patch.py); only the read-only
                                stream paths in viewer_patch.VIEWER_PROXY_PATHS reach the iPhone's worker
 
@@ -191,10 +192,14 @@ class Preview:
         return self._json(writer, 200, {"devices": config.load_devices(), "saved": len(saved)})
 
     async def _frame(self, writer: asyncio.StreamWriter, product: str, mask: bool = False) -> None:
-        if not device_frame.PRODUCT_RE.match(product):
+        product, _, variant = product.partition(".")  # <model>.<WxH>: one display of a foldable
+        if not device_frame.PRODUCT_RE.match(product) or (variant and not device_frame.VARIANT_RE.match(variant)):
             return self._reply(writer, 404, b"not found")
         try:
-            if mask:
+            if variant:
+                found = await asyncio.to_thread(device_frame.bezel_variant_files, product, variant)
+                path = found[1 if mask else 0] if found else None
+            elif mask:
                 path = await asyncio.to_thread(device_frame.mask_file, product)
             else:
                 found = await asyncio.to_thread(device_frame.frame_files, product)

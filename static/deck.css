@@ -22,15 +22,18 @@ body {
 #deck {
   position: fixed;
   inset: 0;
-  display: grid;
-  grid-template-columns: repeat(1, auto);  /* deck.js sets the number of columns */
+  /* Rows of devices; deck.js ends each row with a .row-break. Each row sizes on its own, so a
+     wide device (an open foldable) does not widen the devices above or below it. */
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-items: center;
   align-content: center;
   justify-content: center;
-  gap: 16px;
-  padding: 8px;
+  column-gap: 16px;
+  padding: 0 8px;
 }
+#deck > .tile { margin: 8px 0; }  /* the row gap; a break adds none */
+.row-break { flex-basis: 100%; height: 0; }
 .tile {
   flex: none;
   display: flex;
