@@ -8,6 +8,14 @@ Nothing here sends input to any device.
   decoded by ffmpeg into JPEG frames, sent as MJPEG. adb is found like the deck CLI finds it:
   env ADB, then PATH, then $ANDROID_HOME (or $ANDROID_SDK_ROOT, default ~/Library/Android/sdk)
   /platform-tools/adb. ffmpeg must be on PATH.
+  Some phones cannot record the screen from adb (OnePlus 13R on OxygenOS 16: screenrecord
+  hangs waiting for the hardware encoder, which SELinux keeps from the adb shell). When
+  screenrecord sends no data within FIRST_DATA_SECS and logcat shows that wait, the phone
+  switches to `adb exec-out screencap` (JPEG with -j, else raw pixels) in a loop for good:
+  remembered in the runtime dir per build fingerprint, because every try leaves a screenrecord
+  on the phone that the adb shell may not kill. A phone (not an emulator: a busy one is slow,
+  not broken) whose screenrecord fails QUICK_EXITS times in a row for another reason uses
+  screenshots for SHOTS_RETRY_SECS, then tries screenrecord again.
 - Simulators: simcap.swift, built on first use, reads the simulator's framebuffer and sends a
   JPEG whenever the screen changes (up to DEVICEDECK_SIM_FPS, default 30). When it cannot be
   built or run (private API changed with a new Xcode), `simctl io <udid> screenshot` is polled
@@ -27,6 +35,7 @@ import logging
 import os
 import re
 import shutil
+import struct
 import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
@@ -54,6 +63,16 @@ ADB_LIST_TTL = 5.0
 SERIAL_RE = re.compile(r"^[A-Za-z0-9._:\-]+$")
 BOUNDARY = b"frame"
 AUD = b"\x00\x00\x00\x01\x09\xf0"  # H.264 access unit delimiter
+FIRST_DATA_SECS = 5.0  # screenrecord that sends nothing this long is stuck
+QUICK_EXITS = 3  # screenrecord runs that fail this many times in a row: screenshots for a while
+SHOTS_RETRY_SECS = 600.0  # then screenrecord is tried again
+SHOT_WORKERS = 2  # screencaps in flight at once: one transfers while the next is taken
+SHOT_QUALITY = 80
+RAW_BPP = {1: 4, 2: 4, 3: 3, 4: 2}  # screencap raw formats: RGBA_8888, RGBX_8888, RGB_888, RGB_565
+
+
+class ScreenrecordStuck(RuntimeError):
+    """screenrecord cannot stream from this device."""
 
 
 def adb_path() -> Optional[str]:
@@ -78,21 +97,61 @@ async def stop_process(proc: asyncio.subprocess.Process) -> None:
         await asyncio.wait_for(proc.wait(), 2.0)
 
 
-async def run(*args: str, timeout: float = 10.0) -> str:
+async def run_bytes(*args: str, timeout: float = 10.0, merge_stderr: bool = False) -> bytes:
+    """Stdout of a command; raises with its output when it fails or takes too long."""
     proc = await asyncio.create_subprocess_exec(
-        *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        *args, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT if merge_stderr else asyncio.subprocess.PIPE)
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        out, err = await asyncio.wait_for(proc.communicate(), timeout)
     except asyncio.TimeoutError:
         await stop_process(proc)
         raise RuntimeError(f"{args[0]} timed out") from None
     except BaseException:
         await stop_process(proc)
         raise
-    text = out.decode("utf-8", "replace")
     if proc.returncode:
-        raise RuntimeError(text.strip() or f"{args[0]} exited {proc.returncode}")
-    return text
+        text = (out if merge_stderr else err or b"").decode("utf-8", "replace").strip()
+        raise RuntimeError(text or f"{args[0]} exited {proc.returncode}")
+    return out
+
+
+async def run(*args: str, timeout: float = 10.0) -> str:
+    return (await run_bytes(*args, timeout=timeout, merge_stderr=True)).decode("utf-8", "replace")
+
+
+def shot_to_jpeg(data: bytes) -> bytes:
+    """A screencap (JPEG from -j, or raw: width, height, format, [colour space], pixels) as a
+    JPEG at half the screen size, like the screenrecord stream."""
+    if data[:2] == b"\xff\xd8":
+        image = Image.open(io.BytesIO(data))
+        full = image.size
+        image.draft("RGB", (full[0] // 2, full[1] // 2))  # JPEG decodes at half size
+        image = image.convert("RGB")
+    else:
+        if len(data) < 12:
+            raise RuntimeError("screencap returned no image")
+        width, height, fmt = struct.unpack_from("<III", data)
+        bpp = RAW_BPP.get(fmt)
+        if bpp is None:
+            raise RuntimeError(f"screencap pixel format {fmt} is not supported")
+        head = len(data) - width * height * bpp
+        if head not in (12, 16):  # Android 9+ adds a colour space field
+            raise RuntimeError("screencap raw size does not match its header")
+        pixels = data[head:]
+        if fmt == 4:
+            image = Image.frombuffer("RGB", (width, height), pixels, "raw", "BGR;16", 0, 1)
+        elif fmt == 3:
+            image = Image.frombuffer("RGB", (width, height), pixels, "raw", "RGB", 0, 1)
+        else:
+            image = Image.frombuffer("RGBA", (width, height), pixels, "raw", "RGBA", 0, 1).convert("RGB")
+        full = image.size
+    size = (max(2, full[0] // 2), max(2, full[1] // 2))
+    if image.size != size:
+        image = image.resize(size, Image.BILINEAR)
+    out = io.BytesIO()
+    image.save(out, "JPEG", quality=SHOT_QUALITY)
+    return out.getvalue()
 
 
 def first_line(e: Exception) -> str:
@@ -203,7 +262,12 @@ class Android:
         self.size: Optional[tuple[int, int]] = None
         self.name: Optional[str] = None
         self.meta = ""
+        self.fingerprint = ""
         self.emulator = serial.startswith("emulator-")
+        self.screenshots = False  # screenrecord does not work here: screencap in a loop
+        self.shot_jpeg: Optional[bool] = None  # screencap -j works (None: not tried yet)
+        self.failed_runs = 0  # screenrecord runs in a row that exited right away or sent nothing
+        self.shots_until = 0.0  # screenrecord failed for another reason: screenshots until then
         self.frames = Frames(self._capture)
 
     async def adb(self, *args: str, timeout: float = 10.0) -> str:
@@ -220,9 +284,13 @@ class Android:
 
     async def _describe(self) -> None:
         props = await self.adb("shell", "getprop ro.build.version.release; getprop ro.build.version.sdk; "
-                                        "getprop ro.kernel.qemu; getprop ro.product.model")
-        release, sdk, qemu, model = (props.splitlines() + [""] * 4)[:4]
+                                        "getprop ro.kernel.qemu; getprop ro.product.model; "
+                                        "getprop ro.build.fingerprint")
+        release, sdk, qemu, model, fingerprint = (props.splitlines() + [""] * 5)[:5]
+        self.fingerprint = fingerprint.strip()
         self.emulator = self.serial.startswith("emulator-") or qemu.strip() == "1"
+        if not self.screenshots and not self.emulator and self._marker().exists():
+            self.screenshots = self._marker().read_text().strip() == self.fingerprint
         name = model.strip()
         if self.emulator:
             with contextlib.suppress(Exception):
@@ -231,21 +299,113 @@ class Android:
                                 "emulator" if self.emulator else "physical"])
         self.name = name or self.serial
 
+    def _marker(self) -> Path:
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", self.serial)
+        return config.runtime_dir() / f"android-screenshots-{safe}"
+
     async def _capture(self, frames: Frames) -> None:
         await self.detect()
+        if self.screenshots or time.monotonic() < self.shots_until:
+            return await self._capture_shots(frames)
         frames.error = None
         started = time.monotonic()
-        await self._record_once(frames)
-        if time.monotonic() - started < 2.0:
-            raise RuntimeError("screenrecord exited right away")
+        try:
+            got_frame = await self._record_once(frames)
+        except ScreenrecordStuck as e:
+            if await self._encoder_blocked():
+                self._use_screenshots(f"{e}, the adb shell may not use the video encoder", for_good=True)
+                return await self._capture_shots(frames)
+            failed = str(e)
+        else:
+            if got_frame:
+                self.failed_runs = 0
+            if time.monotonic() - started >= 2.0:
+                return
+            failed = "screenrecord exited right away"
+        self.failed_runs += 1
+        if self.failed_runs >= QUICK_EXITS and not self.emulator:
+            self.failed_runs = 0
+            self._use_screenshots(f"{failed} ({QUICK_EXITS} times)", for_good=False)
+            return await self._capture_shots(frames)
+        raise RuntimeError(failed)
 
-    async def _record_once(self, frames: Frames) -> None:
-        """One screenrecord run, until its time limit, an error, or nobody watches any more."""
+    async def _encoder_blocked(self) -> bool:
+        """screenrecord logs this when SELinux keeps the adb shell from the hardware encoder."""
+        try:
+            log = await self.adb("shell", "logcat -d -s screenrecord:W", timeout=10.0)
+        except Exception:
+            return False
+        return "hwservicemanager.ready" in log
+
+    def _use_screenshots(self, why: str, for_good: bool) -> None:
+        """Switch to screencap: for good (remembered per build) when the phone cannot record,
+        else for SHOTS_RETRY_SECS. The stuck screenrecord is not killed: the adb shell may not
+        signal it there, and `pkill screenrecord` would also end an Appium screen recording."""
+        logger.warning("%s: %s; using screenshots%s", self.serial, why,
+                       "" if for_good else f" for {SHOTS_RETRY_SECS:.0f} s")
+        if not for_good:
+            self.shots_until = time.monotonic() + SHOTS_RETRY_SECS
+            return
+        self.screenshots = True
+        with contextlib.suppress(OSError):
+            self._marker().write_text(self.fingerprint + "\n")
+
+    async def _screenshot(self) -> bytes:
+        """One screencap as a half-size JPEG; -j (JPEG on the phone, Android 16) when it works,
+        since it is about twice as fast over adb as raw pixels."""
+        worked = self.shot_jpeg
+        if worked is not False:
+            try:
+                data = await run_bytes(self.adb_exe, "-s", self.serial, "exec-out", "screencap", "-j",
+                                       timeout=15.0)
+            except RuntimeError:
+                data = b""
+            if data[:2] == b"\xff\xd8":
+                self.shot_jpeg = True
+                return await asyncio.to_thread(shot_to_jpeg, data)
+            if worked:
+                raise RuntimeError("screencap -j returned no JPEG")
+            self.shot_jpeg = False
+        data = await run_bytes(self.adb_exe, "-s", self.serial, "exec-out", "screencap", timeout=15.0)
+        return await asyncio.to_thread(shot_to_jpeg, data)
+
+    async def _capture_shots(self, frames: Frames) -> None:
+        """Screenshots while someone watches, SHOT_WORKERS at once; a late one is dropped."""
+        newest = 0
+        seq = 0
+
+        async def worker() -> None:
+            nonlocal newest, seq
+            while not frames.idle() and not frames.closed:
+                seq += 1
+                mine = seq
+                jpeg = await self._screenshot()
+                frames.error = None
+                if mine > newest:
+                    newest = mine
+                    if jpeg != frames.frame:
+                        await frames.publish(jpeg)
+
+        workers = [asyncio.create_task(worker()) for _ in range(SHOT_WORKERS)]
+        try:
+            await asyncio.gather(*workers)
+        finally:
+            for task in workers:
+                task.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+
+    async def _record_once(self, frames: Frames) -> bool:
+        """One screenrecord run, until its time limit, an error, or nobody watches any more.
+        Returns whether a frame came. Raises ScreenrecordStuck when screenrecord sends no data
+        at all within FIRST_DATA_SECS (a still or dark screen still sends the stream header)."""
         assert self.size is not None
         width, height = self.size
         out_w, out_h = width // 2 & ~1, height // 2 & ~1  # half size is plenty for the panel
         procs: list[asyncio.subprocess.Process] = []
         pump: Optional[asyncio.Task[None]] = None
+        got_frame = False
+        received = [0]  # bytes from screenrecord, counted by _pump
+        started = time.monotonic()
         try:
             record = await asyncio.create_subprocess_exec(
                 self.adb_exe, "-s", self.serial, "exec-out", "screenrecord", "--output-format=h264",
@@ -261,7 +421,7 @@ class Android:
                 "-flush_packets", "1", "-fps_mode", "passthrough", "-",
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
             procs.append(decode)
-            pump = asyncio.create_task(self._pump(record, decode))
+            pump = asyncio.create_task(self._pump(record, decode, received))
             assert decode.stdout is not None
             buf = b""
             idle_since: Optional[float] = None
@@ -271,20 +431,24 @@ class Android:
                 except asyncio.TimeoutError:
                     chunk = None
                 if chunk == b"":
-                    return  # time limit reached or adb went away; Frames starts it again
+                    return got_frame  # time limit reached or adb went away; Frames starts it again
                 if chunk:
                     buf += chunk
                     while (end := buf.find(b"\xff\xd9")) >= 0:
                         start = buf.find(b"\xff\xd8")
                         if 0 <= start < end:
                             await frames.publish(buf[start:end + 2])
+                            got_frame = True
                         buf = buf[end + 2:]
                 if not frames.idle():
                     idle_since = None
                 elif idle_since is None:
                     idle_since = time.monotonic()
                 elif time.monotonic() - idle_since > IDLE_STOP_SECS:
-                    return
+                    return got_frame
+                if not self.emulator and not received[0] and record.returncode is None and \
+                        time.monotonic() - started > FIRST_DATA_SECS:
+                    raise ScreenrecordStuck(f"screenrecord sent nothing in {FIRST_DATA_SECS:.0f} s")
         finally:
             if pump is not None:
                 pump.cancel()
@@ -292,7 +456,8 @@ class Android:
                 await stop_process(proc)
 
     @staticmethod
-    async def _pump(record: asyncio.subprocess.Process, decode: asyncio.subprocess.Process) -> None:
+    async def _pump(record: asyncio.subprocess.Process, decode: asyncio.subprocess.Process,
+                    received: Optional[list[int]] = None) -> None:
         """Copy H.264 from adb to ffmpeg. ffmpeg only knows a frame is complete when the next
         one starts, and a still screen sends no next frame; so after every burst of data an
         access unit delimiter goes in, which closes the frame right away."""
@@ -311,6 +476,8 @@ class Android:
                     data, pending = pending.result(), None
                     if not data:
                         return
+                    if received is not None:
+                        received[0] += len(data)
                     decode.stdin.write(data)
                     dirty = True
                 await decode.stdin.drain()
@@ -323,7 +490,8 @@ class Android:
                 decode.stdin.close()
 
     def info(self) -> dict[str, Any]:
-        return {"id": self.serial, "kind": "android", "name": self.name or self.serial, "meta": self.meta,
+        meta = " · ".join(p for p in (self.meta, "screenshots" if self.screenshots else "") if p)
+        return {"id": self.serial, "kind": "android", "name": self.name or self.serial, "meta": meta,
                 "size": list(self.size) if self.size else None, "frame": None,
                 "error": self.frames.error, "live": self.frames.frame is not None and self.frames.error is None,
                 "stream": f"/android/{self.serial}/stream.mjpg"}
